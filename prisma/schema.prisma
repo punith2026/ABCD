@@ -1,0 +1,179 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enum mirrors the state machine exactly ───────────────────────────────────
+enum UploadStatus {
+  UPLOADED            // Record created, presigned URL handed to frontend
+  PROCESSING          // SQS consumer picked up the S3 event
+  AWAITING_HEADER_ROW // Preview rows extracted, waiting for user to pick header
+  AWAITING_MAPPING    // Header row confirmed, waiting for column mapping
+  MAPPING_ERROR       // User-correctable: wrong column names selected
+  IMPORTING           // Mapping validated, rows being written to DB
+  COMPLETED           // All entries persisted
+  FAILED              // System error (corrupt file, S3 failure, parser crash)
+}
+
+model TrialBalanceUpload {
+  id               String       @id @default(uuid())
+  companyId        String       @map("company_id")
+  fileName         String       @map("file_name")
+  s3Key            String       @unique @map("s3_key")
+  status           UploadStatus @default(UPLOADED)
+
+  // Set when user picks the header row
+  headerRowNumber  Int?         @map("header_row_number")
+  // Cached after selectHeaderRow so submitMapping never re-downloads for validation
+  extractedHeaders Json?        @map("extracted_headers")  // string[]
+
+  // Stored after SQS processing so frontend can render a grid
+  previewRows      Json?        @map("preview_rows")       // PreviewRow[]
+
+  // Persisted mapping once validated
+  columnMapping    Json?        @map("column_mapping")
+
+  // MAPPING_ERROR: user-readable errors, retryable
+  mappingErrors    Json?        @map("mapping_errors")     // string[]
+
+  // FAILED: system error, not retryable
+  errorMessage     String?      @map("error_message")
+
+  createdAt        DateTime     @default(now()) @map("created_at")
+  updatedAt        DateTime     @updatedAt @map("updated_at")
+
+  entries          TrialBalanceEntry[]
+
+  @@map("trial_balance_uploads")
+}
+
+model TrialBalanceEntry {
+  id          String   @id @default(uuid())
+  uploadId    String   @map("upload_id")
+  companyId   String   @map("company_id")
+  accountCode String   @map("account_code")
+  accountName String   @map("account_name")
+  debit       Decimal  @default(0) @db.Decimal(18, 4)
+  credit      Decimal  @default(0) @db.Decimal(18, 4)
+  rowNumber   Int      @map("row_number") // original row number in file
+
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  upload      TrialBalanceUpload @relation(fields: [uploadId], references: [id], onDelete: Cascade)
+
+  @@index([uploadId])
+  @@index([companyId])
+  @@map("trial_balance_entries")
+}
+
+enum EntityType {
+  PARENT
+  SUBSIDIARY
+  ASSOCIATE
+  JOINT_VENTURE
+}
+
+enum PermissionKey {
+  // Reporting Access
+  UPLOAD_DATA        // Access Data Hub — upload Trial Balance files
+  GL_MAPPING         // Map GL accounts to Ind AS line items
+  EDIT_REPORTS       // Edit report content in Report Editor
+  EDIT_DISCLOSURES   // Fill and edit Ind AS disclosure notes
+  VIEW_ALL_REPORTS   // Read-only access to all entity reports
+  EXPORT_REPORTS     // Download PDF and Word exports
+  // Approval Access
+  REVIEW_REPORTS     // Review and comment
+}
+
+model Entity {
+  id                    String     @id @default(uuid())
+  legalEntityName       String
+  cinRegistrationNumber String     @unique
+  industryType          String
+  entityType            EntityType @default(PARENT)
+  ownershipPercentage   Float?     // e.g. 100.0 for 100 %
+  city                  String?
+  state                 String?
+  registeredAddress     String?
+  companyLogoUrl        String?
+
+  // Self-referential — parent / subsidiaries
+  parentEntityId  String?
+  parentEntity    Entity?  @relation("EntityHierarchy", fields: [parentEntityId], references: [id])
+  subsidiaries    Entity[] @relation("EntityHierarchy")
+
+  reportingConfig ReportingConfig?
+  roles           Role[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("entities")
+}
+
+model ReportingConfig {
+  id       String @id @default(uuid())
+  entityId String @unique
+
+  // 1-to-1 with Entity; cascade delete so config is removed when entity is deleted
+  entity Entity @relation(fields: [entityId], references: [id], onDelete: Cascade)
+
+  reportingStandards   String  // "Ind AS" | "GAAP" | "IFRS"
+  baseCurrency         String  // "INR" | "USD" | "EUR"
+  financialYearStart   String  // "APR" (Apr–Mar) | "JAN" (Jan–Dec)
+  reportDenomination   String  // "Units" | "Thousands" | "Lakhs" | "Crores" | "Millions"
+  statutoryAuditorFirm String? // optional — appears in report footer & auditor section
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("reporting_configs")
+}
+
+model Role {
+  id          String  @id @default(uuid())
+  entityId    String
+  name        String
+  description String?
+
+  entity      Entity           @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  permissions RolePermission[]
+  userRoles   UserRole[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Role name must be unique within an entity
+  @@unique([entityId, name])
+  @@map("roles")
+}
+
+model RolePermission {
+  id            String        @id @default(uuid())
+  roleId        String
+  permissionKey PermissionKey
+  isAllowed     Boolean       @default(false)
+
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@unique([roleId, permissionKey])
+  @@map("role_permissions")
+}
+
+model UserRole {
+  id       String @id @default(uuid())
+  userId   String // FK to your users table
+  roleId   String
+  entityId String // denormalised for faster per-entity queries
+
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([userId, roleId])
+  @@map("user_roles")
+}
